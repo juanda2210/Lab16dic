@@ -1,0 +1,269 @@
+{
+  "name": "ChatRAGPostgres",
+  "nodes": [
+    {
+      "parameters": {
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.chatTrigger",
+      "typeVersion": 1.5,
+      "position": [
+        240,
+        432
+      ],
+      "id": "6c0dfbb5-146e-43a2-985c-ce63c1dec06a",
+      "name": "whenChatMessageReceived",
+      "webhookId": "37f06254-c1f3-4f01-9b91-78949a3397b1"
+    },
+    {
+      "parameters": {
+        "jsCode": "const pregunta = $json.chatInput;\n\nif (!pregunta || typeof pregunta !== 'string') {\n  throw new Error('No se recibió una pregunta válida');\n}\n\nreturn {\n  json: {\n    pregunta: pregunta.trim(),\n    texto_embedding: pregunta.trim()\n  }\n};"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        400,
+        240
+      ],
+      "id": "4cd75bf0-7d94-4407-8d88-2dfcec6b0ca2",
+      "name": "prepararPregunta"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://ollama:11434/api/embed",
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "model",
+              "value": "nomic-embed-text"
+            },
+            {
+              "name": "input",
+              "value": "={{ $json.texto_embedding }} "
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        528,
+        448
+      ],
+      "id": "cab0ea91-3280-46da-a66b-484bff0a239a",
+      "name": "embeddingPregunta"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://qdrant:6333/collections/rag_incidentes_ollama/points/search",
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "vector",
+              "value": "={{ $json.embeddings[0] }}"
+            },
+            {
+              "name": "limit",
+              "value": "={{ 3 }}"
+            },
+            {
+              "name": "with_payload",
+              "value": "={{ true }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        672,
+        256
+      ],
+      "id": "dfcd8ff7-277d-43af-904b-823440cbba1f",
+      "name": "searchQdrant"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT a.id,\n       a.titulo,\n       a.problema,\n       c.nombre AS categoria,\n       COALESCE(string_agg(p.orden || '. ' || p.descripcion, E'\\n' ORDER BY p.orden), '') AS solucion\nFROM articulos a\nJOIN categorias c          ON c.id = a.categoria_id\nLEFT JOIN pasos_solucion p ON p.articulo_id = a.id\nWHERE a.id = ANY(string_to_array($1, ',')::int[])\n  AND a.activo AND a.verificado\nGROUP BY a.id, c.nombre\nORDER BY array_position(string_to_array($1, ',')::int[], a.id);",
+        "options": {
+          "queryReplacement": "={{ [ $json.result.map(r => r.id).join(',') ] }}"
+        }
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.9,
+      "position": [
+        784,
+        464
+      ],
+      "id": "221e51ac-dfb5-4113-89d5-fe17dc2ca2ea",
+      "name": "leerDePostgres",
+      "credentials": {
+        "postgres": {
+          "id": "AtJ9tK31vcgfZlGt",
+          "name": "Postgres account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const pregunta = $('whenChatMessageReceived').first().json.chatInput;\nconst filas = $input.all().map(i => i.json).filter(f => f.id);\n\nconst contexto = filas.map(f =>\n  `ID: ${f.id}\nTÍTULO: ${f.titulo}\nCATEGORÍA: ${f.categoria}\nPROBLEMA: ${f.problema}\nSOLUCIÓN:\n${f.solucion}`\n).join('\\n-------------------------\\n');\n\nreturn [{\n  json: {\n    pregunta,\n    contexto: contexto || 'No se encontraron artículos.',\n    articulos_encontrados: filas.length\n  }\n}];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        944,
+        240
+      ],
+      "id": "21b77fcd-4e08-434f-8d17-b337b0697068",
+      "name": "prepareContext"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://ollama:11434/api/chat",
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "model",
+              "value": "qwen2.5:3b"
+            },
+            {
+              "name": "messages",
+              "value": "={{ [\n  {\n    role: \"system\",\n    content: \"Eres un asistente especializado en soporte técnico de TI. Responde en español. Utiliza exclusivamente la información del contexto proporcionado. No inventes procedimientos ni soluciones. Si el contexto no contiene información suficiente, indícalo claramente. Cita los artículos utilizados mediante su ID y título.\"\n  },\n  {\n    role: \"user\",\n    content: \"CONTEXTO DE LA BASE DE CONOCIMIENTO:\\n\\n\" + $json.contexto + \"\\n\\nPREGUNTA DEL USUARIO:\\n\" + $json.pregunta\n  }\n] }}"
+            },
+            {
+              "name": "stream",
+              "value": "={{ false }}"
+            },
+            {
+              "name": "options",
+              "value": "={{ { temperature: 0.1 } }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        1104,
+        416
+      ],
+      "id": "d4ed3560-a74b-4c0d-80ad-ee143e51946f",
+      "name": "generateAnswer"
+    },
+    {
+      "parameters": {
+        "jsCode": "const respuesta = $json.message?.content;\n\nif (!respuesta) {\n  throw new Error('El modelo no generó una respuesta');\n}\n\nreturn {\n  json: {\n    output: respuesta\n  }\n};"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1344,
+        304
+      ],
+      "id": "b827ebfd-bb17-421d-9bf6-6172472ff2dc",
+      "name": "formatResponse"
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "whenChatMessageReceived": {
+      "main": [
+        [
+          {
+            "node": "prepararPregunta",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "prepararPregunta": {
+      "main": [
+        [
+          {
+            "node": "embeddingPregunta",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "embeddingPregunta": {
+      "main": [
+        [
+          {
+            "node": "searchQdrant",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "searchQdrant": {
+      "main": [
+        [
+          {
+            "node": "leerDePostgres",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "leerDePostgres": {
+      "main": [
+        [
+          {
+            "node": "prepareContext",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "prepareContext": {
+      "main": [
+        [
+          {
+            "node": "generateAnswer",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "generateAnswer": {
+      "main": [
+        [
+          {
+            "node": "formatResponse",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate"
+  },
+  "versionId": "b4a9a8c3-6971-4bdb-9ba9-969d3aa76728",
+  "meta": {
+    "instanceId": "235115d185977a9cfb20c9ddef2d3bedff51d3ee1c47375e6d9ad70824904596"
+  },
+  "nodeGroups": [],
+  "id": "uHyGEqfHXsCInKzV",
+  "tags": []
+}
